@@ -1,10 +1,13 @@
 # XMind Reader
 
+新增獨立的結構化 Markdown 流程：`python main.py read --input Vendor_API.pdf --vendor Vendor`。
+經 MarkItDown 轉換、正規化與共用 reader 產生 `vendor_markdown/`；既有 DOC、test case 與 XMind 流程維持原行為。安裝、分階段操作及人工審核請見 [Markdown Reader 使用說明](MARKDOWN_READER_USAGE.md)。
+
 ## 專案目的
 
 本專案是 Vendor API 測試知識管理工具，解決一個核心問題：**如何把分散在 XMind 測試地圖、Confluence 文件、PDF、網頁 URL 中的 Vendor API 測試知識，整理成 AI（Codex）能高效讀取和使用的格式。**
 
-專案包含五個資料整理流程：
+專案包含四個資料整理流程：
 
 1. **XMind 知識庫讀取** (`input_xmind/` → `xmind_detail/`)
    解析已整理好的 XMind 測試案例，抽出結構化欄位（ID、前置條件、步驟、預期結果），按模組和標籤切分為 JSON chunk，供 AI 按需讀取。
@@ -12,72 +15,269 @@
 2. **Vendor 文件解析** (`new_vendor_source/` → `new_vendor_detail/`)
    讀取新 Vendor 的 Confluence 匯出文件，抽取 API endpoints、error codes、capability profile 等結構化知識。
 
-3. **URL 補充讀取** (URL → `new_vendor_detail/<Vendor>/vendor_url/`)
-   抓取 Vendor API 文件網頁，支援靜態 URL + Playwright browser fallback + OpenAPI JSON 自動偵測。
+3. **PDF／HTML／URL 文件讀取** (來源 → `new_vendor_detail/<Vendor>/vendor_markdown/`)
+   使用 `main.py read` 統一取得、轉成 Markdown、正規化並產生結構化文件與 JSON 索引。
 
-4. **PDF 補充讀取** (PDF → `new_vendor_detail/<Vendor>/vendor_pdf/`)
-   解析 Vendor 額外提供的 PDF API 文件，產生 endpoint index 和 section chunks。
-
-5. **測試案例生成** (`new_vendor_detail/` → `output/`)
+4. **測試案例生成** (`new_vendor_detail/` → `output/`)
    從 Vendor 中間格式建立 draft JSON、自動產生 API parameter validation 與部分 User Behavior 測試案例、輸出 MeterSphere 相容的 XMind 檔，並回讀驗證。
 
 另有一個與 production pipeline 隔離的 **Rovo MCP Confluence Phase 0 capability spike**，用來驗證 private Confluence page 的唯讀存取、Markdown fidelity、截斷／分頁行為與 REST storage-format 備援可行性。Phase 0 通過前，不會接入 `main.py doc`。
 
-## 系統架構與資料流
+## 系統架構與流程
 
-依據 `xmind_reader_flowchart.md` 的分層架構，主流程將廠商規格與歷史案例知識匯入 generator，最後寫出並回讀驗證 XMind：
+以下流程圖整理目前的主要資料流與模組分工。
+
+### 1. 系統高階架構總覽
 
 ```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 32, 'rankSpacing': 60, 'padding': 16}}}%%
 flowchart LR
-  X["input_xmind/<br/>User_Behavior_map.xmind"] --> XR["xmind_reader_main.py<br/>解析、擷取、分塊"]
-  XR --> XD["xmind_detail/User_Behavior_map/<br/>modules/*.json"]
-  D["new_vendor_source/<br/>Vendor_&lt;Vendor&gt;.doc/.docx"] --> DR["doc_reader_main.py<br/>解析文件與參數相依性"]
-  DR --> DD["new_vendor_detail/&lt;Vendor&gt;/<br/>endpoints、error codes、capabilities"]
-  XD --> G["generator_main.py<br/>建構、生成與驗證 draft"]
-  DD --> G
-  G --> O["output/&lt;Vendor&gt;/<br/>draft_test_cases.json"]
-  O --> W["metersphere_xmind_writer.py<br/>寫入 XMind"]
-  W --> V["xmind_validator.py<br/>回讀驗證"]
-  V --> F["&lt;Vendor&gt;_test_cases.xmind<br/>驗證報告與摘要"]
-  P["廠商 PDF / API URL"] --> S["pdf / url 補充讀取"]
-  S --> DD
+  user(("工程師 (Engineer)"))
+  confluence(("Confluence 匯出\nVendor_{Vendor}.doc/.docx/.html"))
+  vendor_web(("廠商 API 文件\n.pdf / .html / URL"))
+  xmind_src(("XMind 來源\nuser_behavior_map.xmind\n或 *.xmind"))
+
+  cli["統一 CLI 入口 (main.py)\nxmind | doc | read | generate | new-vendor"]
+  phase0["Confluence 實驗整合\n(scripts/run_rovo_phase0.py)"]
+
+  vendor["階段一：廠商文件處理\ndoc_reader_main.py\n→ new_vendor_detail/{Vendor}/"]
+  read_iso["獨立文件讀取 (main.py read)\nMarkItDown_reader_main.py\n→ vendor_markdown/"]
+  ingest["階段二：歷史知識擷取\nxmind_reader_main.py\n→ xmind_detail/User_Behavior_map/"]
+  gen["階段三：測試案例生成\ngenerator_main.py\n→ output/{Vendor}/draft_test_cases.json"]
+  xmindout["階段四：XMind 輸出與驗證\nmetersphere_xmind_writer.py\n→ output/{Vendor}/{Vendor}_test_cases.xmind"]
+
+  user -->|"執行指令"| cli
+  user -->|"執行獨立實驗"| phase0
+  phase0 -.->|"唯讀讀取頁面"| confluence
+
+  confluence -->|"new_vendor_source/"| vendor
+  vendor_web -->|"獨立補充來源"| read_iso
+  xmind_src -->|"input_xmind/"| ingest
+
+  cli -->|"doc / new-vendor"| vendor
+  cli -->|"read"| read_iso
+  cli -->|"xmind / new-vendor"| ingest
+  cli -->|"generate / new-vendor"| gen
+
+  vendor -->|"廠商規格 JSON"| gen
+  ingest -->|"User_Behavior_map chunks"| gen
+  gen -->|"驗證後 draft + 合併人工修改"| xmindout
+
+  classDef toneTeal fill:#ccfbf1,stroke:#0f766e,stroke-width:1.5px,color:#134e4a
+  classDef toneAmber fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f
+  classDef toneBlue fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#172554
+  classDef toneMint fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d
+  classDef toneRose fill:#ffe4e6,stroke:#e11d48,stroke-width:1.5px,color:#881337
+  classDef toneIndigo fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#312e81
+
+  class user,confluence,phase0 toneIndigo
+  class vendor_web,gen toneMint
+  class cli toneTeal
+  class vendor,read_iso toneAmber
+  class ingest,xmind_src toneBlue
+  class xmindout toneRose
 ```
 
-| 階段 | 指令 | 輸入 | 主要輸出 |
-| --- | --- | --- | --- |
-| 歷史知識擷取 | `main.py xmind` | `input_xmind/*.xmind` | `xmind_detail/<Vendor>/` 的 raw、modules、tags 與 Markdown |
-| 廠商規格處理 | `main.py doc` | `Vendor_<Vendor>.doc/.docx` 或 HTML | `new_vendor_detail/<Vendor>/` 的 endpoint、錯誤碼、能力與相依性資料 |
-| 補充規格讀取 | `main.py pdf` / `main.py url` | PDF 或網頁文件 | `new_vendor_detail/<Vendor>/vendor_pdf/` 或 `vendor_url/` |
-| 案例生成與驗證 | `main.py generate --vendor <Vendor>` | 廠商規格與 `User_Behavior_map` 的 JSON chunks | `draft_test_cases.json`、XMind、驗證報告與摘要 |
+### 2. 各階段輸入與輸出檔案規格
 
-`main.py new-vendor <Vendor>` 會依序尋找並解析 `User_Behavior_map.xmind`、處理廠商 DOC／DOCX，然後生成、寫入與驗證案例；`--human-xmind` 可在生成階段合併人工修改的工作版。Confluence Phase 0 是獨立的唯讀實驗流程。
+| 階段 | 對應指令 / 入口 | 需要的輸入檔案 | 搜尋 / 預設位置 | 產出位置與主要檔案 |
+| :--- | :--- | :--- | :--- | :--- |
+| **階段一：廠商文件處理**（`new-vendor` 自動流程） | `python main.py new-vendor <Vendor>`（`src/new_vendor_main.py`） | **`Vendor_<Vendor>.doc`**（優先）或 **`Vendor_<Vendor>.docx`**（不分大小寫） | 由 `--input-root`（預設 `.`）遞迴搜尋（忽略 `.git`、`output`、`__pycache__`），通常放在 `new_vendor_source/`；多檔同名會互動選擇 | `new_vendor_detail/<Vendor>/`（`api_summary.md`、`endpoints.json`、`error_codes.json`、`capability_profile.json`、`vendor_master_checklist.json`、`game_codes.json`、`raw_doc.json`、`source_meta.json`） |
+| **階段一：廠商文件處理**（獨立 `doc` 指令） | `python main.py doc`（`src/doc_reader_main.py`） | **`.doc`**（Confluence MIME/HTML 匯出）、**`.docx`**、**`.html`**、**`.htm`** | 預設掃描 `new_vendor_source/`，或透過 `--input` 指定單檔／資料夾 | 同上（`new_vendor_detail/<Vendor>/`） |
+| **階段一補充：PDF / HTML / URL 讀取** | `python main.py read`（`src/MarkItDown_reader_main.py`） | **`.pdf`**、本機 **`.html`** 或遠端 **`--url`** | 透過 `--input` 或 `--url` 指定（獨立流程，不自動餵給 `new-vendor` / `generate`） | `new_vendor_detail/<Vendor>/vendor_markdown/`（`full_text.md`、manifest 與 JSON 索引） |
+| **階段二：歷史知識擷取**（`new-vendor` 自動流程） | `python main.py new-vendor <Vendor>`（內部呼叫 `xmind_reader_main.py`） | **固定讀取 `user_behavior_map.xmind`**（不分大小寫） | 由 `--input-root`（預設 `.`）遞迴搜尋，通常放在 `input_xmind/`；多檔同名會互動選擇 | `xmind_detail/User_Behavior_map/`（`summary/`、`modules/`、`tags/`、`markdown/`、`raw/`、`source_meta/`） |
+| **階段二：歷史知識擷取**（獨立 `xmind` 指令） | `python main.py xmind`（`src/xmind_reader_main.py`） | 任意 **`*.xmind`**（例如既有廠商案例 `<Vendor>_test_cases.xmind` 或 `User_Behavior_map.xmind`） | 預設掃描 `input_xmind/`，或透過 `--input` 指定單檔／資料夾 | `xmind_detail/<Vendor>/`（依檔名推斷或由 `--vendor` 指定） |
+| **階段三與四：測試生成與 XMind 輸出** | `python main.py generate --vendor <Vendor>`（`src/generator_main.py`） | `new_vendor_detail/<Vendor>/` + `xmind_detail/User_Behavior_map/`；選用 `--human-xmind <工作版.xmind>`（需含 `merge_key:`） | `--vendor-detail new_vendor_detail`、`--xmind-detail xmind_detail` | `output/<Vendor>/`（`draft_test_cases.json`、`<Vendor>_test_cases.xmind`、`<Vendor>_test_cases_no_merge_key.xmind`、驗證報告、摘要與 merge manifest） |
+
+### 3. 新廠商整合端到端時序圖（`new_vendor_main.py`）
+
+```mermaid
+%%{init: {'sequence': {'actorMargin': 70, 'messageMargin': 46, 'boxMargin': 16, 'noteMargin': 14, 'width': 165}}}%%
+sequenceDiagram
+  autonumber
+  actor Engineer as 工程師
+  participant CLI as 統一 CLI<br/>(main.py)
+  participant Orch as 新廠商流程<br/>(new_vendor_main.py)
+  participant Disc as 檔案探索<br/>(input_discovery.py)
+  participant Ingest as XMind 知識擷取<br/>(xmind_reader_main.py)
+  participant Doc as 廠商文件讀取<br/>(doc_reader_main.py)
+  participant Gen as 測試案例生成<br/>(generator_main.py)
+  participant Out as XMind 輸出與驗證
+
+  Engineer->>CLI: python main.py new-vendor {Vendor}
+  CLI->>Orch: 分派新廠商流程
+
+  rect rgb(241, 245, 249)
+    Note over Orch,Disc: 前置步驟：遞迴搜尋輸入檔案（不分大小寫）
+    Orch->>Disc: 搜尋 user_behavior_map.xmind
+    Disc-->>Orch: 回傳 XMind 檔案路徑
+    Orch->>Disc: 搜尋 Vendor_{Vendor}.doc / .docx
+    Disc-->>Orch: 回傳廠商文件路徑
+  end
+
+  rect rgb(219, 234, 254)
+    Note over Orch,Ingest: 歷史知識擷取（讀取 user_behavior_map.xmind）
+    Orch->>Ingest: 傳入 user_behavior_map.xmind
+    Note over Ingest: 內部處理：<br/>1. 解析心智圖與擷取案例<br/>2. SHA256 增量比對<br/>3. 依模組與標籤切分 chunks
+    Ingest-->>Orch: 輸出至 xmind_detail/User_Behavior_map/
+  end
+
+  rect rgb(254, 243, 199)
+    Note over Orch,Doc: 廠商文件處理（讀取 Vendor_{Vendor}.doc / .docx）
+    Orch->>Doc: 傳入 Vendor_{Vendor}.doc(.docx)
+    Note over Doc: 內部處理：<br/>1. 解析文件表格與 pre 範例<br/>2. 抽取 endpoints / error_codes<br/>3. 抽取 capability_profile / checklist
+    Doc-->>Orch: 輸出至 new_vendor_detail/{Vendor}/
+  end
+
+  rect rgb(220, 252, 231)
+    Note over Orch,Gen: 測試案例生成（結合兩者輸出）
+    Orch->>Gen: 啟動生成 (--no-merge-key-copy)
+    Note over Gen: 內部處理：<br/>1. 建立 draft_test_cases.json<br/>2. 產生 API parameter 測項<br/>3. 改寫 User_Behavior_map 參考測項
+  end
+
+  rect rgb(255, 228, 230)
+    Note over Gen,Out: XMind 輸出與回讀驗證
+    Gen->>Out: 寫入 {Vendor}_test_cases.xmind 與無 key 交付版
+    Gen->>Out: xmind_validator.py 回讀驗證與產出報告
+    Out-->>Engineer: 完成 output/{Vendor}/ 所有交付檔
+  end
+```
+
+### 4. 子系統細部管線圖
+
+#### 4.1 資料輸入管線：廠商文件處理與歷史知識擷取
+
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 30, 'rankSpacing': 55, 'padding': 16}}}%%
+flowchart LR
+  subgraph lane_doc["階段一（主流程）：Confluence 廠商文件"]
+    confluence(("new_vendor_source/\nVendor_{Vendor}.doc / .docx\n(獨立 doc 亦支援 .html/.htm)")) -->|"輸入文件"| doc_reader["文件讀取器 (doc_reader_main.py)"]
+    doc_reader -->|"解析"| doc_parse["文件解析器 (doc_parser.py)"]
+    doc_reader -->|"擷取"| doc_extract["廠商細節擷取 (doc_extractor.py)"]
+    doc_extract -->|"相依性"| param_dep["參數相依性分析 (parameter_dependency.py)"]
+    doc_reader -->|"匯出"| doc_export["廠商細節匯出 (doc_exporter.py)\n→ new_vendor_detail/{Vendor}/"]
+  end
+
+  subgraph lane_read["階段一（補充流程）：PDF / HTML / URL"]
+    web_src(("廠商 .pdf / 本機 .html\n或遠端 --url")) -->|"main.py read"| md_reader["統一讀取器 (MarkItDown_reader_main.py)"]
+    md_reader -->|"遠端抓取"| url_fetch["URL 抓取 (url_fetcher.py)"]
+    md_reader -->|"轉換與正規化"| md_out["正規化與索引 (MarkItDown_reader/)\n→ vendor_markdown/"]
+  end
+
+  subgraph lane_xmind["階段二：歷史知識擷取（XMind）"]
+    xmind_file(("input_xmind/\nnew-vendor 固定讀 user_behavior_map.xmind\n獨立 xmind 可讀任意 *.xmind")) -->|"輸入 XMind"| xmind_in["XMind 讀取器 (xmind_reader_main.py)"]
+    xmind_in -->|"解析"| xmind_parse["XMind 解析器 (xmind_parser.py)"]
+    xmind_in -->|"擷取"| k_extract["測試案例擷取 (knowledge_extractor.py)"]
+    xmind_in -->|"分塊"| k_chunk["知識分塊 (knowledge_chunker.py)"]
+    xmind_in -->|"匯出"| k_export["知識匯出器 (exporters/)\n→ xmind_detail/{Vendor}/"]
+  end
+
+  classDef toneAmber fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f
+  classDef toneBlue fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#172554
+  classDef toneIndigo fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#312e81
+  classDef toneMint fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d
+
+  class confluence toneIndigo
+  class web_src toneMint
+  class doc_reader,doc_parse,doc_extract,param_dep,doc_export,md_reader,url_fetch,md_out toneAmber
+  class xmind_file,xmind_in,xmind_parse,k_extract,k_chunk,k_export toneBlue
+```
+
+#### 4.2 核心產出管線：測試案例生成與 XMind 輸出
+
+```mermaid
+%%{init: {'flowchart': {'nodeSpacing': 30, 'rankSpacing': 55, 'padding': 16}}}%%
+flowchart LR
+  vendor_in(("new_vendor_detail/{Vendor}/\nendpoints / error_codes /\ncapability_profile / checklist"))
+  xmind_in(("xmind_detail/User_Behavior_map/\nmodules/*.json"))
+  human_in(("選用 --human-xmind\n含 merge_key: 的工作版 .xmind"))
+
+  gen_cli["生成入口 (generator_main.py)"]
+
+  subgraph stage_ctx["上下文與策略"]
+    ctx["生成上下文 (case_generation_context.py)"]
+    err_pol["多錯誤策略 (multi_error_policy.py)"]
+    ref_sel["參考案例選擇器 (reference_selector.py)"]
+  end
+
+  subgraph stage_draft["草稿建構與驗證"]
+    draft["草稿建構器 (draft_builder.py)"]
+    ep_ana["Endpoint 分析 (endpoint_analyzer.py)"]
+    beh_map["使用者行為對應 (user_behavior_mapping.py)"]
+    draft_val["草稿驗證器 (draft_validator.py)"]
+    draft_schema["草稿結構定義 (draft_schema.py)"]
+  end
+
+  subgraph stage_merge["人工修改合併"]
+    human_merge["人工修改 XMind 合併器 (human_xmind_merger.py)"]
+  end
+
+  subgraph stage_out["XMind 輸出 (output/{Vendor}/)"]
+    writer["MeterSphere XMind 寫入器\n{Vendor}_test_cases.xmind\n(可選 _no_merge_key.xmind)"]
+    validator["XMind 驗證器 (xmind_validator.py)\nvalidation_report.json"]
+  end
+
+  vendor_in --> gen_cli
+  xmind_in --> ref_sel
+  human_in -.->|"合併人工編輯"| human_merge
+
+  gen_cli -->|"建立上下文"| ctx
+  ctx -->|"選擇錯誤策略"| err_pol
+  ctx -->|"挑選參考分類"| ref_sel
+
+  gen_cli -->|"建構草稿"| draft
+  draft -->|"分析 Endpoint"| ep_ana
+  draft -->|"對應行為"| beh_map
+
+  draft_val -->|"檢查 Schema"| draft_schema
+  draft_val -->|"檢查行為對應"| beh_map
+
+  gen_cli -->|"合併人工修改"| human_merge
+  human_merge -->|"使用 Schema"| draft_schema
+
+  gen_cli -->|"寫入案例"| writer
+  gen_cli -->|"回讀驗證"| validator
+  draft_schema -.->|"案例 Schema"| writer
+  draft_val -.->|"驗證草稿"| writer
+  beh_map -.->|"行為對應"| writer
+
+  classDef toneAmber fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f
+  classDef toneMint fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d
+  classDef toneRose fill:#ffe4e6,stroke:#e11d48,stroke-width:1.5px,color:#881337
+  classDef toneBlue fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#172554
+
+  class vendor_in toneAmber
+  class gen_cli,ref_sel,ctx,err_pol,draft,ep_ana,beh_map,draft_val,draft_schema,human_merge toneMint
+  class writer,validator toneRose
+  class xmind_in,human_in toneBlue
+```
+
 
 ## 近期更新
 
 - Rovo MCP contract 已升級至 v2：使用 `https://mcp.atlassian.com/v2/mcp`、`getAccessibleAtlassianResources` 與 `getConfluenceContent`。
 - Phase 0 runner 新增 `--read-url`，可直接將單一 private Confluence page 讀成 Markdown 並輸出到終端；此模式不是完整 Hard Gate。
-- API parameter generator 支援 vendor-specific multi-error policy；同一 Vendor 有多個文件化錯誤碼時，會依 mutation kind 選擇對應錯誤，不再任意套用單一 fallback。
-- Doc extractor 會從 parameter description 或 request example 標記 nullable 欄位；generator 對這類欄位產生 JSON `null` 測項，而不是空字串。
+- API parameter generator 支援 vendor-specific multi-error policy；同一 Vendor 有多個文件化錯誤碼時，會依 mutation kind 選擇對應錯誤。
+- Doc extractor 會從 parameter description 或 request example 標記 nullable 欄位；generator 對這類欄位產生 JSON `null` 測項。
 - ISO-8601 time string 新增 wrong-format 測項；numeric/bool 的 wrong-type 測項優先使用 string，數值欄位也會覆蓋 `0`、負數與 decimal boundary。
-- Currency validation step 統一命名為 `Input invalid currency`，並持續優先匹配文件化的 currency error。
-
+- Currency validation step 統一命名為 `Input invalid currency`。
 
 ## 安裝方式
 
-本專案直接使用電腦上已安裝的 Python，不要求建立 virtual environment。建議 Python 3.10 以上，並使用 user-site 安裝，避免需要系統管理員權限。
-
-### Windows（PowerShell / Command Prompt）
+### Windows
 
 ```bash
-py -3.12 -m pip install --user --upgrade pip
-py -3.12 -m pip install --user -r requirements.txt
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
 ```
 
 ### macOS / Linux
 
 ```bash
-python3 -m pip install --user --upgrade pip
-python3 -m pip install --user -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
 ```
 
 主要依賴：`lxml`、`python-docx`、`beautifulsoup4`、`markdownify`、`pymupdf4llm`。
@@ -85,11 +285,7 @@ python3 -m pip install --user -r requirements.txt
 如需執行 Rovo MCP Phase 0，另安裝隔離依賴：
 
 ```bash
-# Windows
-py -3.12 -m pip install --user -r requirements-phase0.txt
-
-# macOS / Linux
-python3 -m pip install --user -r requirements-phase0.txt
+pip install -r requirements-phase0.txt
 ```
 
 Phase 0 目前固定使用 `mcp==2.1.1`。SDK 升級會使既有 tool-schema contract 失效，必須重新執行 Phase 0。
@@ -103,7 +299,7 @@ URL reader 有 Windows PowerShell fallback，但只會在 Windows 上啟用；ma
 
 ## 執行方式
 
-Production pipeline 統一透過 `main.py` 進入，支援 `xmind`、`doc`、`pdf`、`url`、`generate`、`new-vendor` 六個子命令。Phase 0 使用獨立 script，不是 `main.py` 子命令。
+Production pipeline 統一透過 `main.py` 進入，支援 `xmind`、`doc`、`read`、`generate`、`new-vendor` 五個子命令。Phase 0 使用獨立 script，不是 `main.py` 子命令。
 
 > macOS / Linux 若沒有 `python` 指令，請將以下範例中的 `python` 改為 `python3`，例如 `python3 main.py xmind`。
 
@@ -111,31 +307,14 @@ Production pipeline 統一透過 `main.py` 進入，支援 `xmind`、`doc`、`pd
 
 ```bash
 # 掃描 input_xmind/ 列出可處理檔案
-python3 main.py xmind
+python main.py xmind
 
-# 使用完整參數讀取單一 XMind，輸出至指定知識庫目錄
-python3 main.py xmind \
-  --input input_xmind/user_behavior_map.xmind \
-  --output xmind_detail \
-  --vendor User_Behavior_map \
-  --log-level INFO
+# 指定單一檔案
+python main.py xmind --input EGTDigital_test_cases.xmind
 
-# 強制重新產生，包含新版內容比既有輸出更小的情況
-python3 main.py xmind \
-  --input input_xmind/user_behavior_map.xmind \
-  --output xmind_detail \
-  --vendor User_Behavior_map \
-  --force \
-  --log-level INFO
+# 指定 Vendor 名稱
+python main.py xmind --input EGTDigital_test_cases.xmind --vendor EGTDigital
 ```
-
-參數說明：
-
-- `--input`：XMind 檔案、`input_xmind/` 下的檔名，或包含多個 `.xmind` 的目錄。省略時掃描 `input_xmind/`。
-- `--output`：知識庫輸出根目錄，預設為 `xmind_detail`。
-- `--vendor`：指定 Vendor 輸出目錄名稱；省略時從 XMind 檔名推導。
-- `--force`：忽略既有內容大小保護並強制重新產生。
-- `--log-level`：設定 log level，預設為 `INFO`。
 
 ### Vendor 文件解析
 
@@ -149,7 +328,7 @@ Doc reader 會依文件章節順序抽取 endpoint 的 request / response `<pre>
 
 ### Rovo MCP Confluence Phase 0
 
-目前完成的是 **Rovo MCP v2 唯讀 capability spike、單頁 Markdown reader 與 Hard Gate evidence runner**，尚未新增 `python main.py doc --confluence-url ...`。Phase 0 不會呼叫 Confluence write tool、不會修改既有 Vendor output，也不會把 private page body 寫入 repository 或 evidence。
+目前完成的是**唯讀 capability spike 與 Hard Gate evidence runner**，尚未新增 `python main.py doc --confluence-url ...`。Phase 0 不會呼叫 Confluence write tool、不會修改既有 Vendor output，也不會把 private page body 寫入 repository 或 evidence。
 
 準備方式：
 
@@ -160,32 +339,12 @@ Doc reader 會依文件章節順序抽取 endpoint 的 request / response `<pre>
 Rovo MCP 必要環境變數：
 
 ```text
-ROVO_MCP_URL=https://mcp.atlassian.com/v2/mcp
-ROVO_MCP_ALLOWED_SITES=ngvgs.atlassian.net
+ROVO_MCP_URL=https://mcp.atlassian.com/v1/mcp/authv2
+ROVO_MCP_ALLOWED_SITES=company.atlassian.net
 ROVO_MCP_EMAIL=...              # personal Basic auth
 ROVO_MCP_API_TOKEN=...          # personal Basic auth
 ROVO_MCP_API_KEY=...            # service-account Bearer auth
 ```
-
-Personal token 的 Confluence read scope baseline 是 `read:confluence:agent-interface`。Organization 仍須啟用 API token authentication，並在 Rovo MCP Permissions 允許 Confluence Read。
-
-可將上述設定放在 gitignored 的 `.env.rovo`，執行前載入：
-
-```bash
-set -a
-source .env.rovo
-set +a
-```
-
-直接讀取單一 Confluence page，輸出完整 Markdown 到終端：
-
-```bash
-PYTHONPATH=src python3 scripts/run_rovo_phase0.py \
-  --read-url "https://ngvgs.atlassian.net/wiki/spaces/GA/pages/1471053840/Vendor_Alea" \
-  --auth-mode personal
-```
-
-`--read-url` 仍會驗證 v2 endpoint、required tools、allowed site、唯一 `cloudId`、canonical URL、response page ID、Markdown envelope 與 payload limits，但不需要 fixture/attestation，也不會產生 Hard Gate evidence。
 
 如需驗證 REST API v2 storage-format Plan B，再設定：
 
@@ -201,7 +360,7 @@ CONFLUENCE_REST_BEARER_TOKEN=... # Bearer only
 > 下列多行命令使用 macOS/Linux 的 `\`；Windows PowerShell 請改用反引號 `` ` ``，或參考 [ROVO_PHASE0_RUNBOOK.md](ROVO_PHASE0_RUNBOOK.md) 的 PowerShell 範例。
 
 ```bash
-PYTHONPATH=src python3 scripts/run_rovo_phase0.py \
+python scripts/run_rovo_phase0.py \
   --manifest phase0/fixture_manifest.local.json \
   --admin-attestation phase0/admin_attestation.local.json \
   --failure-observations phase0/failure_observations.local.json \
@@ -215,7 +374,7 @@ Preflight 固定輸出 `status: pending` 並以 exit code `2` 結束，表示尚
 執行完整 live spike：
 
 ```bash
-PYTHONPATH=src python3 scripts/run_rovo_phase0.py \
+python scripts/run_rovo_phase0.py \
   --manifest phase0/fixture_manifest.local.json \
   --auth-mode personal \
   --auth-mode service_account \
@@ -238,61 +397,24 @@ Evidence 只保存 hash、數量、tool schema、錯誤分類與 gate decision�
 ### URL 補充讀取
 
 ```bash
-python main.py url --url https://vendor.example.com/api-docs --vendor NewVendor
-python main.py url --url http://docs.gpk.asia/seamless-wallet --vendor GPK --username gpkdoc --password gpkdoc
-python main.py url --html exported_vendor_doc.html --url https://vendor.example.com/api-docs --vendor NewVendor
+python main.py read --url https://vendor.example.com/api-docs --vendor NewVendor
+python main.py read --url http://docs.gpk.asia/seamless-wallet --vendor GPK --username gpkdoc --password gpkdoc
+python main.py read --input exported_vendor_doc.html --source-url https://vendor.example.com/api-docs --vendor NewVendor
 ```
 
 ### PDF 補充讀取
 
 ```bash
-python main.py pdf --pdf Vendor_API_Spec.pdf --vendor Vendor
+python main.py read --input Vendor_API_Spec.pdf --vendor Vendor
 ```
 
 ### 測試案例生成
 
-新 Vendor 建議使用 `new-vendor` 一次完成來源搜尋、文件解析、測試案例生成、XMind 輸出與回讀驗證。Vendor 名稱是必要的 positional argument：
-
 ```bash
-# 使用預設目錄處理新 Vendor
-python3 main.py new-vendor Veligames
-
-# 使用完整 pipeline 參數，並強制重新讀取 Vendor 文件
-python3 main.py new-vendor Veligames \
-  --input-root . \
-  --xmind-detail xmind_detail \
-  --vendor-detail new_vendor_detail \
-  --output output \
-  --force \
-  --log-level INFO
+python main.py generate --vendor Esoterica
+python main.py generate --vendor CasinoGate --human-xmind input_xmind/CasinoGate_test_cases_copy.xmind
+python main.py generate --vendor CasinoGate --human-xmind input_xmind/CasinoGate_test_cases_copy.xmind --no-merge-key-copy
 ```
-
-如果 `new_vendor_detail/<Vendor>/` 已經存在，只想重新生成測試案例與 XMind，才使用 `generate --vendor`：
-
-```bash
-python3 main.py generate \
-  --vendor Esoterica \
-  --vendor-detail new_vendor_detail \
-  --xmind-detail xmind_detail \
-  --output output \
-  --log-level INFO
-
-# 合併人工維護的 XMind，並額外輸出不含 merge_key 的交付版本
-python3 main.py generate \
-  --vendor CasinoGate \
-  --human-xmind input_xmind/CasinoGate_test_cases_copy.xmind \
-  --no-merge-key-copy
-```
-
-`new-vendor` 參數說明：
-
-- `vendor`：必要的 Vendor 名稱，例如 `Veligames`；不使用 `--vendor`。
-- `--input-root`：遞迴搜尋 `user_behavior_map.xmind` 與 Vendor 文件的起始目錄，預設為目前目錄。
-- `--xmind-detail`：XMind 知識庫輸出／參考根目錄，預設為 `xmind_detail`。
-- `--vendor-detail`：Vendor 文件解析結果根目錄，預設為 `new_vendor_detail`。
-- `--output`：測試案例與 XMind 輸出根目錄，預設為 `output`。
-- `--force`：強制重新讀取 Vendor 文件。
-- `--log-level`：設定 log level，預設為 `INFO`。
 
 ### New Vendor 一次執行流程
 
@@ -302,8 +424,8 @@ python3 main.py generate \
 Windows：
 
 ```bash
-py -3.12 main.py new-vendor Veligames
-py -3.12 run_new_vendor.py Veligames
+python main.py new-vendor Veligames
+python run_new_vendor.py Veligames
 ```
 
 macOS / Linux：
@@ -313,14 +435,14 @@ python3 main.py new-vendor Veligames
 python3 run_new_vendor.py Veligames
 ```
 
-`Veligames` 可替換成任何 vendor 名稱，例如 `CasinoGate` 或 `Vibra_Gaming`。它是 positional argument，因此正確格式是 `new-vendor Veligames`，不是 `new-vendor --vendor Veligames`。
+`Veligames` 可替換成任何 vendor 名稱，例如 `CasinoGate` 或 `Vibra_Gaming`。
 
 舊的 `run_new_vendor.py Veligames` 仍保留作為相容入口，內部會轉呼叫 `main.py new-vendor Veligames`。
 
 兩個入口共用 `src/new_vendor_main.py` 的 `build_new_vendor_parser()`：
 
-- `python3 run_new_vendor.py Veligames`：簡化入口，只接受 vendor 名稱。
-- `python3 main.py new-vendor Veligames`：完整入口，可使用 `--input-root`、`--xmind-detail`、`--vendor-detail`、`--output`、`--force`、`--log-level` 等 pipeline options。
+- `python run_new_vendor.py Veligames`：簡化入口，只接受 vendor 名稱。
+- `python main.py new-vendor Veligames`：完整入口，可使用 `--input-root`、`--output`、`--force` 等 pipeline options。
 - `run_new_vendor.py -h` 與 `main.py new-vendor -h` 會依入口顯示各自適用的說明，但 vendor argument 的定義只維護一份。
 
 一次執行：建立 draft JSON → 產生 API parameter validation 與 User Behavior 案例 → 輸出 XMind → 回讀驗證。
@@ -398,8 +520,7 @@ new_vendor_detail/
     game_codes.json                   遊戲代碼/類型表格
     raw_doc.json                      解析後原始段落/表格
     source_meta.json                  來源檔 meta
-    vendor_pdf/                       PDF reader 輸出
-    vendor_url/                       URL reader 輸出
+    vendor_markdown/                  獨立 read 流程輸出
 xmind_detail/
   <Vendor>/
     summary/                          統計與報告
@@ -421,12 +542,11 @@ phase0/                                Phase 0 manifest／attestation 範本
 phase0-evidence/                       Live evidence（gitignored，不可提交）
 scripts/
   run_rovo_phase0.py                   Read-only Phase 0 runner
+main.py                               CLI 統一入口
 src/
-  main.py                             CLI 統一入口
   xmind_reader_main.py                XMind 流程控制
   doc_reader_main.py                  Doc 流程控制
-  pdf_reader_main.py                  PDF 流程控制
-  url_reader_main.py                  URL 流程控制
+  MarkItDown_reader_main.py             統一 read CLI
   generator_main.py                   Generate 流程控制
   parser/                             XMind 解析
   extractor/                          知識抽取
@@ -447,7 +567,7 @@ src/
 
 | 檔案 | 功能 |
 |---|---|
-| `main.py` | CLI 統一入口，提供 `xmind`、`doc`、`pdf`、`url`、`generate`、`new-vendor` 六個子命令，委派給對應流程執行。Phase 0 維持獨立 script。 |
+| `main.py` | CLI 統一入口，提供 `xmind`、`doc`、`read`、`generate`、`new-vendor` 五個子命令，委派給對應流程執行。Phase 0 維持獨立 script。 |
 
 ### XMind 流程 (`python main.py xmind`)
 
@@ -473,32 +593,20 @@ src/
 
 | 檔案 | 功能 |
 |---|---|
-| `scripts/run_rovo_phase0.py` | Rovo MCP v2 Phase 0 CLI。可用 `--read-url` 直接輸出單頁 Markdown，或執行 manifest/config preflight 與 Basic/Bearer Hard Gate，輸出 sanitized evidence。 |
-| `doc_reader/confluence_phase0.py` | 驗證 v2 endpoint、`getConfluenceContent` typed arguments、host → cloudId 唯一映射、response page ID、Markdown envelope、continuation/cursor、payload limits、REST storage DOM inventory與 Rovo/REST page version 一致性。 |
+| `scripts/run_rovo_phase0.py` | Phase 0 CLI。執行 manifest/config preflight，或以 personal Basic + service-account Bearer 完成 live read-only spike；輸出 sanitized evidence。 |
+| `doc_reader/confluence_phase0.py` | 驗證 required tools、tool schema、host → cloudId 唯一映射、MCP response envelope、Markdown inventory、continuation/cursor、payload limits、REST storage DOM inventory與 Rovo/REST page version 一致性。 |
 | `phase0/*.example.json` | 九類 fixture manifest、admin checklist 與 failure matrix 範本。實際 `.local.json` 不提交。 |
 | `tests/test_confluence_phase0.py` | Synthetic contract tests，涵蓋 schema mismatch、empty/malformed response、ambiguous Markdown、cursor loop、截斷上限、REST complex structure、event-loop guard 與 evidence secret redaction。 |
-### PDF Reader 流程 (`python main.py pdf`)
+### 統一文件讀取流程 (`python main.py read`)
 
-| 檔案 | 功能 |
+PDF／HTML 經 MarkItDown 轉換，再正規化成 full_text.md，由共用 reader 輸出 JSON。所有結果都直接放在 `new_vendor_detail/<Vendor>/vendor_markdown/`，不再建立來源或版本子資料夾。`pdf`／`url` 舊 CLI 已移除；詳細流程見 [使用說明](MARKDOWN_READER_USAGE.md)。
+
+| 模組 | 功能 |
 |---|---|
-| `pdf_reader_main.py` | 流程主控制器。執行 validation → Markdown 轉換 → endpoint index → section chunking。 |
-| `pdf_reader/pdf_validator.py` | PDF 可讀性驗證。檢查是否有可抽取文字；掃描版只輸出報告，不做 OCR。 |
-| `pdf_reader/pdf_markdown_reader.py` | 用 `pymupdf4llm` 轉 Markdown，僅供除錯或 fallback。 |
-| `pdf_reader/pdf_endpoint_indexer.py` | Endpoint index 建立器。偵測 GET/POST、`/api/xxx`、action-style 等格式，含 wallet endpoint role 對應。 |
-| `pdf_reader/pdf_section_chunker.py` | 依 endpoint 切分 section，不產生 page-level JSON。 |
-| `pdf_reader/pdf_exporter.py` | 輸出 manifest、validation_report、endpoint_index、sections/、full_text.md。 |
+| `MarkItDown_reader_main.py` | 統一 read CLI 與階段參數驗證。 |
+| `MarkItDown_reader/` | 轉換、正規化、canonical Markdown reader、flat manifest 與 JSON 輸出。 |
 
-### URL Reader 流程 (`python main.py url`)
-
-| 檔案 | 功能 |
-|---|---|
-| `url_reader_main.py` | 流程主控制器。抓取 URL 或讀取本地 HTML，自動偵測 OpenAPI JSON 或 HTML，合併 endpoint index + action index，切分 section chunks。 |
-| `url_reader/url_fetcher.py` | URL 抓取。全平台優先用 `urllib`，Windows 補用 PowerShell fallback。靜態失敗時自動嘗試 Playwright Chromium。提供 `is_openapi_like()` 偵測 OpenAPI schema。 |
-| `url_reader/html_markdown_reader.py` | HTML → Markdown。優先用 BeautifulSoup + markdownify，否則用內建 parser。自動清除 script/style/nav/footer。 |
-| `url_reader/openapi_reader.py` | OpenAPI JSON → Markdown。將 `paths` 轉為 endpoint / method / parameters / responses 表格。 |
-| `url_reader/action_indexer.py` | Wallet action index。偵測 `action: bet`、`action: win` 等格式，自動分類 role（balance / bet / settlement / rollback），補充 PDF endpoint indexer 漏抓的 wallet action。 |
-| `url_reader/url_section_chunker.py` | 依 endpoint index 切分 section chunks。 |
-| `url_reader/url_exporter.py` | 輸出 manifest、validation_report、endpoint_index、sections/、full_text.md。結構與 PDF reader 對齊。 |
+遠端抓取仍共用底層 `url_reader/url_fetcher.py`；明確指定 legacy PDF converter 時沿用 `pdf_reader/pdf_markdown_reader.py`。這些底層模組不提供舊 CLI。
 
 ### Generate 流程 (`python main.py generate`)
 
@@ -508,11 +616,10 @@ src/
 | `generator/draft_builder.py` | Draft JSON 鷹架。讀取 capability_profile / endpoints / error_codes / checklist，組合 draft 檔。包含 endpoint 角色推斷、前置條件模板、generation_mapping（category → XMind section 對應表）。 |
 | `generator/draft_schema.py` | Draft schema 常數。定義 `SCHEMA_VERSION`、XMind 欄位標籤、API parameter test 合約、allowed output sections、category → section mapping、required/optional 欄位、negative keywords。 |
 | `generator/draft_validator.py` | Draft JSON 驗證器。檢查 required fields、output_section 合法性、category → section routing、scenario 格式、preconditions/remarks 標籤、steps 完整性、expected_error、id 唯一性。 |
-| `generator/case_generation_context.py` | 生成上下文。從 draft 取出 generation context（capability_profile、endpoint_roles、endpoint_analysis、error_codes、game_codes），保留文件化 parameter-error candidates，並產生預設測試帳號。 |
-| `generator/multi_error_policy.py` | 多錯誤碼選擇策略。依 Vendor、mutation kind、parameter 與 endpoint context 選擇文件化錯誤碼；未註冊的多錯誤情境 fail closed。 |
+| `generator/case_generation_context.py` | 生成上下文。從 draft 取出 generation context（capability_profile、endpoint_roles、endpoint_analysis、error_codes、game_codes），選擇 parameter error code，產生預設測試帳號。 |
 | `generator/endpoint_analyzer.py` | Endpoint topology / parameter semantics 分析器。從 endpoint role 和 request parameters 判斷 betAndSettle combined endpoint、multiple bets endpoint 形態、settlement 是否有 round-end control parameter / jackpot control parameter。 |
 | `generator/reference_selector.py` | 參考知識選擇。依 capability_profile + endpoint_analysis 選擇 mandatory、conditional mandatory、capability-specific categories，並找出對應的 xmind_detail chunk 檔案作為參考。 |
-| `generator/test_case_generator.py` | 測試案例生成器。遍歷 request parameters，產生 required/optional/nullable/array/object 測項；支援 vendor multi-error policy、numeric/decimal boundary、ISO time format 與 currency 規則。API parameter remarks/response 使用 doc pre，缺少時輸出 `{}`；同時從 User_Behavior_map 產生各類 User Behavior 測項。 |
+| `generator/test_case_generator.py` | 測試案例生成器。遍歷每個 endpoint 的 request parameters，產生 required/optional/array 參數測項；API parameter remarks 和 expected response 使用 doc pre，沒有 pre 就輸出 `{}`，不自產 response sample；若 error response pre 看起來是 parameter validation shape，會沿用該 shape 並替換 code 欄位；同時從 User_Behavior_map 參考案例產生 Launch Game、Bet and Settle、Cancel Bet、Balance、Game type 等 User Behavior 測項。 |
 | `generator/human_xmind_merger.py` | Human-edited XMind merge。以 `merge_key:<stable_case_id>` 對齊新舊 case，保留 human scenario / steps / markers，追蹤人工新增與刪除，並刷新舊的 API payload remarks，避免 launch-game payload 或舊 error sample 污染新版案例。 |
 | `generator/test_case_summary.py` | 產生 `<Vendor>_test_cases_summary.md`，統計 User Behavior / API parameter test 數量、抽到的 User_Behavior_map 分支與 endpoint topology 摘要。 |
 | `xmind_writer/metersphere_profile_extractor.py` | MeterSphere profile 提取。從 golden XMind 參考檔抽出 case 欄位風格、topic 深度、writer guidance，供 writer 遵循。 |
@@ -527,12 +634,8 @@ src/
 - Case 排序以 endpoint 為群組；endpoint 內的 request parameters 依 request pre 欄位順序排列，path parameter 仍會先產生。
 - `amount Input negative number` 會優先關聯文件中包含 `Insufficient funds` / `Insufficient balance` 的 error code。
 - rollback/refund 類 endpoint 若有 `amount`，會加上 `amount Input lower than bet_amount`。
-- request 內若有 `currency`，會加上 `Input invalid currency`，並優先關聯 `Currency mismatch`。
-- 文件 description 標示 `nullable`／`can be null`／`may be null`，或 request example 使用 JSON `null` 時，blank 類測項會改為 `<parameter> input null` 並送出 JSON `null`。
-- data type 測項會依 doc parameter type 命名，例如 numeric/bool 參數產生 `input string`，string 參數產生 `input int`；array/object 仍保留特殊測項。
-- 數值參數涵蓋 `0`、負數與 decimal precision boundary；numeric string 會保留 JSON string 格式。
-- request example 為 ISO-8601 datetime string 時，會增加 `input wrong format` 測項。
-- 同一 Vendor 有多個 parameter-validation error 時，registered vendor policy 會依 missing/blank/wrong-type/invalid-format 等 mutation kind 選擇文件化錯誤碼；無匹配 policy 時 fail closed，不臆測錯誤碼。
+- request 內若有 `currency`，會加上 `currency Input invalid currency`，並優先關聯 `Currency mismatch`。
+- data type 測項會依 doc parameter type 命名，例如 string 參數產生 `input int`，int/bool 參數產生 `input string`；array/object 仍保留特殊測項。
 - timestamp/time 類 sample value 會用目前 Unix timestamp 產生，避免固定舊時間。
 
 
@@ -541,13 +644,13 @@ src/
 完整測試：
 
 ```bash
-python3 -m unittest discover -s tests
+python -m unittest discover -s tests
 ```
 
 只執行 Phase 0 contract tests：
 
 ```bash
-python3 -m unittest tests.test_confluence_phase0 -v
+python -m unittest tests.test_confluence_phase0 -v
 ```
 
 Live Rovo/REST integration 不會在一般 test discovery 中執行；必須透過 `scripts/run_rovo_phase0.py` 明確 opt in。
@@ -569,12 +672,11 @@ Live Rovo/REST integration 不會在一般 test discovery 中執行；必須透�
 3. `new_vendor_detail/<Vendor>/endpoints.json`
 4. `new_vendor_detail/<Vendor>/error_codes.json`
 5. 必要時才讀 `api_summary.md`
-6. DOC/HTML 不足時讀 `vendor_pdf/manifest.json` → `endpoint_index.json` → 需要的 `sections/*.json`
-7. URL 補充時讀 `vendor_url/manifest.json` → `endpoint_index.json` → 需要的 `sections/*.json`
-8. 對照既有 `xmind_detail/<Vendor>/modules/*.json`
-9. 除錯才讀 `raw_doc.json`、`vendor_pdf/full_text.md` 或 `vendor_url/full_text.md`
+6. 對照既有 `xmind_detail/<Vendor>/modules/*.json`
+7. PDF／HTML／URL 額外文件使用獨立的 `main.py read`，先看 `vendor_markdown/` 的 manifest 與索引，再讀需要的 Markdown／JSON
+8. 除錯時才讀 `raw_doc.json` 或 `vendor_markdown/full_text.md`
 
-重點：DOC/HTML reader output 是主要來源，PDF Reader 與 URL Reader 是補充來源。
+DOC/HTML reader output 是 generator 的主要來源；`read` 產物目前不會自動餵入 `generate` 或 `new-vendor`。
 
 
 ## 已知限制
@@ -586,7 +688,7 @@ Live Rovo/REST integration 不會在一般 test discovery 中執行；必須透�
 - PDF Reader 不做 OCR；掃描版或圖片型 PDF 只輸出 validation report。
 - URL 靜態抓取不一定能處理 JavaScript render 的文件（Stoplight、Swagger UI、Redoc）。
 - User Behavior 目前是參考案例改寫，不是完整 business-flow payload composer。
-- Rovo MCP 目前提供 Phase 0 runner 與獨立 `--read-url` Markdown 輸出，尚未接入 `main.py doc`、MarkdownDocumentParser、extractor 或 exporter；不得把單頁讀取成功或 `status: pending` 視為 Hard Gate 通過。
+- Rovo MCP 目前只完成 Phase 0 runner，尚未接入 `main.py doc`、extractor 或 exporter；不得把 `status: pending` 視為 Hard Gate 通過。
 - Live Phase 0 需要 organization admin 設定、兩種測試 identity、受控 fixture pages 與 failure observations；repository 內只有 synthetic fixtures，不含 private Confluence body。
 
 
