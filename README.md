@@ -23,6 +23,35 @@
 
 另有一個與 production pipeline 隔離的 **Rovo MCP Confluence Phase 0 capability spike**，用來驗證 private Confluence page 的唯讀存取、Markdown fidelity、截斷／分頁行為與 REST storage-format 備援可行性。Phase 0 通過前，不會接入 `main.py doc`。
 
+## 系統架構與資料流
+
+依據 `xmind_reader_flowchart.md` 的分層架構，主流程將廠商規格與歷史案例知識匯入 generator，最後寫出並回讀驗證 XMind：
+
+```mermaid
+flowchart LR
+  X["input_xmind/<br/>User_Behavior_map.xmind"] --> XR["xmind_reader_main.py<br/>解析、擷取、分塊"]
+  XR --> XD["xmind_detail/User_Behavior_map/<br/>modules/*.json"]
+  D["new_vendor_source/<br/>Vendor_&lt;Vendor&gt;.doc/.docx"] --> DR["doc_reader_main.py<br/>解析文件與參數相依性"]
+  DR --> DD["new_vendor_detail/&lt;Vendor&gt;/<br/>endpoints、error codes、capabilities"]
+  XD --> G["generator_main.py<br/>建構、生成與驗證 draft"]
+  DD --> G
+  G --> O["output/&lt;Vendor&gt;/<br/>draft_test_cases.json"]
+  O --> W["metersphere_xmind_writer.py<br/>寫入 XMind"]
+  W --> V["xmind_validator.py<br/>回讀驗證"]
+  V --> F["&lt;Vendor&gt;_test_cases.xmind<br/>驗證報告與摘要"]
+  P["廠商 PDF / API URL"] --> S["pdf / url 補充讀取"]
+  S --> DD
+```
+
+| 階段 | 指令 | 輸入 | 主要輸出 |
+| --- | --- | --- | --- |
+| 歷史知識擷取 | `main.py xmind` | `input_xmind/*.xmind` | `xmind_detail/<Vendor>/` 的 raw、modules、tags 與 Markdown |
+| 廠商規格處理 | `main.py doc` | `Vendor_<Vendor>.doc/.docx` 或 HTML | `new_vendor_detail/<Vendor>/` 的 endpoint、錯誤碼、能力與相依性資料 |
+| 補充規格讀取 | `main.py pdf` / `main.py url` | PDF 或網頁文件 | `new_vendor_detail/<Vendor>/vendor_pdf/` 或 `vendor_url/` |
+| 案例生成與驗證 | `main.py generate --vendor <Vendor>` | 廠商規格與 `User_Behavior_map` 的 JSON chunks | `draft_test_cases.json`、XMind、驗證報告與摘要 |
+
+`main.py new-vendor <Vendor>` 會依序尋找並解析 `User_Behavior_map.xmind`、處理廠商 DOC／DOCX，然後生成、寫入與驗證案例；`--human-xmind` 可在生成階段合併人工修改的工作版。Confluence Phase 0 是獨立的唯讀實驗流程。
+
 ## 近期更新
 
 - Rovo MCP contract 已升級至 v2：使用 `https://mcp.atlassian.com/v2/mcp`、`getAccessibleAtlassianResources` 與 `getConfluenceContent`。
